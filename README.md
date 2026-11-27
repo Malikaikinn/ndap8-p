@@ -1,5 +1,9 @@
 # NDAP-8 - Narrowband Data-over-Audio Protocol
 
+## Experimental profile in this fork
+
+[NDAP-8-P](NDAP8_P.md) adds an opt-in 120 ms two-chirp sync sequence and lower-frequency header and payload carriers. Standard NDAP-8 modes are unchanged.
+
 NDAP-8 moves data between computers as sound: a burst of
 multi-tone audio, played by one machine's speaker and
 recorded by another's microphone (or exchanged as a WAV
