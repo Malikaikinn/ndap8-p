@@ -1,25 +1,21 @@
-# Experimental Air Lab interoperability
+# Air Lab interoperability
 
-This optional Python adapter adds the Android Air Lab 0.4.9 long-message
-formats: segmented Resilient P and single-frame Faster long messages.
-It does not replace the original NDAP-8-P codec or change stock NDAP-8
-modes. Original P receivers do not decode the new frames.
+One fixed profile: the 20 ms single-frame NDAP-8-P format used by
+**Faster long messages** in Air Lab 0.4.9. It keeps the two chirps and
+the 5 ms guard. It does not offer other encodings. The original NDAP-8
+and standalone NDAP-8-P tools elsewhere in the repository are unchanged.
 
-Faster long messages uses one interleaved rate-1/3 frame. Air Lab 0.4.9
-sends 20 ms active symbols with a 5 ms guard; the adapter also accepts
-the earlier experimental 10 ms frames. Checksums verify data integrity,
-not sender identity. Sender IDs and aliases are unverified labels.
+On Air Lab 0.4.9, enable NDAP-8-P and Faster long messages and send a
+13-512 UTF-8 byte message to use this format. The receiver here takes
+one mono 48 kHz capture per call. In Python, use `air_lab.encode` and
+`air_lab.decode` (see the smoke test). The sender ID and alias are
+unverified labels. No Android app or audio routing changes are included.
 
-A Redmi K70 Ultra and Blackview BV9300 Pro exchange was reported
-successful with about 500 bytes in each direction using slow and fast
-modes in Air Lab 0.4.9. This was not a reliability benchmark or a duplex
-test. This adapter contains no Android app, speaker settings, or field
-recordings.
+The faster setting worked in a user-reported phone-to-phone test with
+about 500 bytes on a Redmi K70 Ultra and Blackview BV9300 Pro. The test
+below is offline; it does not establish over-the-air Python-to-phone
+compatibility or simultaneous duplex.
 
-Requires Python 3 and NumPy. From the repository root on this branch:
+Requires Python 3 and NumPy. From the repository root:
 
-    python -m unittest test_ndap8_p
     python experimental/air_lab_interop/tests/phone_payload_smoke.py
-
-The smoke test shows encoding a message and decoding successive blocks
-of mono 48 kHz signed 16-bit PCM.

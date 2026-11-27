@@ -1,9 +1,4 @@
-"""Experimental, single-frame resilient NDAP-8-P payload.
-
-Two pips and a CRC-gated mini header, followed by one interleaved
-rate-1/3 convolutional frame. The mini's next_speaker value 3 is
-reserved for this private simplex profile, not duplex negotiation.
-"""
+"""Fixed 20 ms NDAP-8-P single-frame modem."""
 import secrets
 import struct
 import zlib
@@ -15,40 +10,31 @@ import ndap8_p
 MODE = ndap.MODES["C"]
 MASK = [int(400 <= f <= 2200) for f in MODE.grid]
 TONES = np.arange(400, 2301, 100)
-CFG = ndap.Cfg("resilient-p-single", TONES, np.linspace(1., .72, len(TONES)), 480,
-               bits=[2] * len(TONES))
 GUARD = 240
-SLOT = CFG.sym + GUARD
 HEADER_END = len(ndap8_p._SYNC) + ndap._mini_len(ndap8_p._MINI)
 MAX_RAW = 11 + 16 + 1 + 24 + 512
 MAX_INFO = MAX_RAW + 7
-MARKER = 3
 STEADY_MARKER = 2
 STEADY_CFG = ndap.Cfg("resilient-p-steady", TONES, np.linspace(1., .72, len(TONES)), 960,
                       bits=[2] * len(TONES))
 
 
-def profile(steady):
-    cfg = STEADY_CFG if steady else CFG
-    return cfg, cfg.sym+GUARD
-
-
-def frame_end(length, steady=False):
-    cfg, slot = profile(steady)
+def frame_end(length):
+    cfg, slot = STEADY_CFG, STEADY_CFG.sym + GUARD
     coded = len(ndap.CODE_GENS) * (length * 8 + ndap.K_TAIL)
     return HEADER_END + (ndap.PREAMBLE + -(-coded // cfg.bits_per_sym)) * slot
 
 
 def is_header(h):
-    return h is not None and h["mode"] == "C" and h["mask"] == MASK and h["next_speaker"] in (MARKER, STEADY_MARKER)
+    return h is not None and h["mode"] == "C" and h["mask"] == MASK and h["next_speaker"] == STEADY_MARKER
 
 
 def valid_header(h):
     return (h["index"], h["total"], h["final"], h["token"]) == (0, 1, True, None) and 8 <= h["seglen"] <= MAX_INFO
 
 
-def encode(data, steady=False):
-    cfg, _ = profile(steady)
+def encode(data):
+    cfg = STEADY_CFG
     if not 1 <= len(data) <= MAX_RAW:
         raise ValueError("invalid one-frame P payload size")
     stored, flags = ndap._stored_of(data)
@@ -59,15 +45,15 @@ def encode(data, steady=False):
     coded = ndap._permute(coded, ndap._data_perm_P(len(coded)))
     wave = np.r_[ndap8_p._SYNC,
                  ndap._mini_encode("C", secrets.randbits(16), 0, 1, len(info), MASK,
-                                   cfg=ndap8_p._MINI, final=True, next_speaker=STEADY_MARKER if steady else MARKER),
+                                   cfg=ndap8_p._MINI, final=True, next_speaker=STEADY_MARKER),
                  ndap._modulate_bits_g(coded, cfg, GUARD)]
-    assert len(wave) == frame_end(len(info), steady)
+    assert len(wave) == frame_end(len(info) )
     return wave * ndap8_p._envelope(len(wave))
 
 
-def decode_payload(samples, length, soft=False, steady=False):
-    cfg, slot = profile(steady)
-    if not 8 <= length <= MAX_INFO or len(samples) != frame_end(length, steady):
+def decode_payload(samples, length, soft=False):
+    cfg, slot = STEADY_CFG, STEADY_CFG.sym + GUARD
+    if not 8 <= length <= MAX_INFO or len(samples) != frame_end(length):
         raise ValueError("invalid one-frame P size")
     coded_len = len(ndap.CODE_GENS) * (length * 8 + ndap.K_TAIL)
     slots = (len(samples) - HEADER_END) // slot
@@ -110,9 +96,9 @@ def decode_payload(samples, length, soft=False, steady=False):
     return data
 
 
-def timing_candidates(samples, frame_samples, steady=False):
+def timing_candidates(samples, frame_samples):
     """Use known guard gaps to estimate clock rate without guessing message bits."""
-    cfg, slot = profile(steady)
+    cfg, slot = STEADY_CFG, STEADY_CFG.sym + GUARD
     rows = np.arange((frame_samples - HEADER_END) // slot)
     if len(rows) < 12:
         return []
