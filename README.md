@@ -1,8 +1,15 @@
 # NDAP-8 - Narrowband Data-over-Audio Protocol
 
-## Experimental profile in this fork
+## Standard NDAP and experimental P in this fork
 
-[NDAP-8-P](NDAP8_P.md) adds an opt-in 120 ms two-chirp sync sequence and lower-frequency header and payload carriers. Standard NDAP-8 modes are unchanged.
+The standard Python and JavaScript codecs follow upstream **NDAP 8.2**
+(wire revision **0x82**). Standard 8.2 bursts are not compatible with
+standard 8.0 or 8.1 bursts in either direction.
+
+[NDAP-8-P](NDAP8_P.md) is a separate opt-in format with a 120 ms
+two-chirp sync and lower-frequency carriers. It keeps its original
+on-air format. The [Air Lab phone adapter](https://github.com/Malikaikinn/ndap8-p/tree/air-lab-interop/experimental/air_lab_interop)
+on the interop branch likewise retains its own Air Lab 0.4.9 format.
 
 NDAP-8 moves data between computers as sound: a burst of
 multi-tone audio, played by one machine's speaker and
@@ -29,7 +36,7 @@ Design points, in one paragraph each:
   segmentation scheme - parameterized per mode.
 - **Segmentation.** Payloads are split into ~2 s segments,
   each with its own robust mini-header (mode, session,
-  segment index, tone mask, optional origin token). A
+  segment index, stored section length, tone mask, optional origin token). A
   mid-burst fade costs named segments, not the message;
   a full-message CRC-32 gates success, and a NACK
   convention re-sends only the failed segments.
@@ -47,30 +54,20 @@ independent implementation tests against.
 
 ## Modes and measured performance
 
-All rates below are measured on the simulated channel
-harness described in SPEC.md section 14, with a 1,500-byte
-payload of real source code. Net rate = payload bytes /
-total burst seconds, sounding and mini-headers included.
+These are end-to-end rates for the upstream 8.2 simulated comparison
+using a 3,000-byte payload, including the sounding and mini-headers.
+They are not phone throughput estimates.
 
-| Mode | Design | Measured net rate |
+| Mode | Design | 8.2 net rate |
 |---|---|---|
-| A "very fast" | 39 tones, 5 ms symbols, differential 8-PSK, RS(255,239) | **1,271 B/s** on a clean channel; 732 B/s per direction in duplex |
-| B "fast" | 77 tones, 10 ms + 10 ms guard, differential QPSK, RS(255,191), per-tone exclusion | **339 B/s** on office, living-room, and device-chain channels (450 B/s clean) |
-| C "sturdy" | up to 39 tones, 20 ms + 10 ms guard, differential QPSK with soft LLRs into a rate-1/3 convolutional code | **58 B/s** burst-total (~108 B/s body rate) |
-| below C | - | analyzer recommends **USE_NDAP6** |
+| A "very fast" | 39 tones, 5 ms symbols, differential 8-PSK, shortened RS(255,239) | 1,531 B/s |
+| B "fast" | 77 tones, 10 ms + 10 ms guard, differential QPSK, shortened RS(255,223) | 508 B/s |
+| C "sturdy" | Up to 39 tones, 20 ms + 10 ms guard, differential QPSK and rate-1/3 convolutional coding | 63 B/s |
+| Below C | Analyzer recommends USE_NDAP6 | — |
 
-**Mode C in a noisy room is marginal - stated plainly.**
-On the noisy-room channel (babble at 15 dB, strong echoes,
-a reverberant tail), Mode C fully passes in roughly half of
-independent draws; when it fails, the loss is confined to
-1-3 named segments of 15. The protocol's answer is the one
-built into it: segmentation confines the damage, the decode
-report names the failed segments, and the NACK convention
-re-sends only those. A sender who needs certainty in a
-noisy room should treat Mode C as best-effort-plus-NACK.
-On the cafe channel the analyzer recommends USE_NDAP6 and
-all three NDAP-8 modes fail loudly rather than producing
-wrong bytes.
+See [CHANGELOG.md](CHANGELOG.md) for the measured 8.2 noise sweep.
+The simulated room-channel table in [SPEC.md](SPEC.md) section 14.1
+is historical 8.0/8.1 data and was not rerun for 8.2.
 
 ## Demo
 
@@ -116,7 +113,7 @@ prohibited because it destroys the differential-phase data.
 
 ```python
 y = ndap.add_expression(ndap.encode_adaptive(data, "B"))
-ndap.decode_adaptive(y)          # byte-exact; so does a rev 8.0 receiver
+ndap.decode_adaptive(y)          # byte-exact with the standard 8.2 decoder
 ```
 
 CLI:
@@ -137,18 +134,17 @@ authentication only - NDAP audio is decodable by anyone
 with the specification and is not encryption. See SPEC.md
 section 10.
 
-## Revision 8.1
+## Revision 8.2
 
-The on-air format is unchanged (wire version byte 8; every 8.0
-burst decodes, every 8.1 burst is an 8.0 burst). The receiver now
-acquires the burst by normalized cross-correlation against the
-sounding with an offset retry ladder, falling back to the 8.0
-finder, retries with the slow gain envelope divided out, and
-validates mini-headers more strictly; an optional Expression
-Layer lets senders add data-free character. Details and measured
-before/after numbers: `CHANGELOG.md` and SPEC.md sections 12, 14,
-19. Run the tests with `python3 -m unittest discover -s tests -v`
-(and `npm test` in `js/`).
+Orthogonal detector windows improve A/B noise tolerance. The new wire
+revision also uses a lower-crest preamble, shorter frames, and exact
+stored section lengths. Correlation acquisition, slow-envelope
+normalization, and the optional Expression Layer carry forward from
+8.1. A valid header announcing a different wire revision raises
+`RevisionError` rather than guessing the payload format.
+
+See [CHANGELOG.md](CHANGELOG.md) and [SPEC.md](SPEC.md). Run the tests
+with `python3 -m unittest discover -s tests -v` and `npm test` in `js/`.
 
 ## Conformance
 
@@ -191,7 +187,7 @@ both directions. See `js/README.md`.
 ## Honest limits
 
 - **Every number here is from a simulated harness.**
-  Nothing in this release has yet been validated over live
+  The standard 8.2 results above have not been validated over live
   air; a real-air test plan exists and its results will be
   added to the spec when they land.
 - **Real phone DSP is not simulated faithfully.**
@@ -206,7 +202,7 @@ both directions. See `js/README.md`.
   recording path is a protocol parameter and is reported
   with real-air results).
 - **Mode A is a clean-channel mode**, and Mode C's noisy-
-  room marginality is documented above and in SPEC.md
+  room marginality for the prior revisions is documented in SPEC.md
   section 14 rather than averaged away.
 - **The mode is fixed at burst start.** A one-way burst
   has no backchannel; a room that degrades mid-burst costs
