@@ -3,7 +3,7 @@ import os
 import struct
 import zlib
 import numpy as np
-import ndap
+import ndap8_p_legacy as ndap
 
 MAX_PAYLOAD=1024
 MAX_CAPTURE=8*ndap.SR

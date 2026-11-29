@@ -4,7 +4,7 @@ import uuid
 import zlib
 
 import numpy as np
-import ndap
+import ndap8_p_legacy as ndap
 import ndap8_p
 import single_frame_p as modem
 

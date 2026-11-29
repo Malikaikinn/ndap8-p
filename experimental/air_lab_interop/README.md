@@ -19,3 +19,10 @@ compatibility or simultaneous duplex.
 Requires Python 3 and NumPy. From the repository root:
 
     python experimental/air_lab_interop/tests/phone_payload_smoke.py
+
+## Standard NDAP 8.2 vs. Air Lab
+
+The repository also contains standard NDAP 8.2. This adapter deliberately
+keeps the Air Lab 0.4.9 format: the same mini-header, tones, coding and
+timing. It uses the P profile's frozen wire helper, not the standard
+8.2 codec. No phone app update is needed for this repository sync.

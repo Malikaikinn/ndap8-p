@@ -4,7 +4,7 @@ import struct
 import zlib
 
 import numpy as np
-import ndap
+import ndap8_p_legacy as ndap
 import ndap8_p
 
 MODE = ndap.MODES["C"]
