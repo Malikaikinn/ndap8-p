@@ -20,6 +20,11 @@
 
 export const SR = 48000;
 
+// Implementation/document revision. The on-air revision byte (WIRE_REV,
+// see the mini-header) is a separate wire-level constant. 8.2 is a
+// clean-slate break: it neither decodes nor is decoded by 8.0/8.1.
+export const IMPL_VERSION = "8.2.0";
+
 // ------------------------------------------------------------ byte helpers
 function concatBytes(...parts) {
   let n = 0;
@@ -955,13 +960,14 @@ function percentile(a, q) {            // numpy linear interpolation
 // ------------------------------------------------------------ complex detector (least squares)
 // Detector rows = first N rows of pinv([B | conj(B)]) for the windowed
 // basis B (sym x N). Computed with the normal equations
-// (G = B2^H B2, Gauss-Jordan with partial pivoting); the detector
-// matrices' condition numbers are <= ~91, so the squared conditioning
-// (~8e3) leaves ~1e-12 relative error — measured in PORT-REPORT.md.
+// (G = B2^H B2, Gauss-Jordan with partial pivoting). Rev 8.2 projects A
+// and B with a rectangular window (condition number 1; 8.1's tapered
+// windows had 32 and 91), so the squared conditioning stays tiny; the
+// tapered C / mini / sounding-2 detectors are <= ~30.
 
-function _hann_tukey(sym) {
+function _hann_tukey(sym, taper = 0.25) {
   const win = new Float64Array(sym).fill(1);
-  const r = Math.trunc(0.25 * sym / 2);
+  const r = Math.trunc(taper * sym / 2);
   if (r > 0) {
     for (let i = 0; i < r; i++) win[i] = 0.5 - 0.5 * Math.cos(Math.PI * i / r);
     for (let i = 0; i < r; i++) win[sym - r + i] = win[r - 1 - i];
@@ -970,9 +976,9 @@ function _hann_tukey(sym) {
 }
 
 const _DET_CACHE = new Map();
-function _detector(sym, freqs, win, Ere, Eim) {
+function _detector(sym, freqs, win, Ere, Eim, taper = 0.25) {
   const N = freqs.length;
-  const key = `${sym}|${Array.from(freqs).join(",")}`;
+  const key = `${sym}|${taper}|${Array.from(freqs).join(",")}`;
   const hit = _DET_CACHE.get(key);
   if (hit) return hit;
   const M = 2 * N;
@@ -1063,8 +1069,9 @@ function _grid_freqs(lo, hi, step) {
 }
 
 export class Cfg {
-  constructor(name, freqs, gains, sym, bits = null) {
+  constructor(name, freqs, gains, sym, bits = null, taper = 0.25) {
     this.name = name;
+    this.taper = taper;
     this.freqs = Float64Array.from(freqs);
     this.gains = Float64Array.from(gains);
     this.sym = Math.trunc(sym);
@@ -1079,7 +1086,7 @@ export class Cfg {
   basis() {
     if (this._basis === null) {
       const N = this.ntones, sym = this.sym;
-      const win = _hann_tukey(sym);
+      const win = _hann_tukey(sym, this.taper);
       const Ere = new Float64Array(sym * N), Eim = new Float64Array(sym * N);
       for (let t = 0; t < sym; t++) {
         for (let k = 0; k < N; k++) {
@@ -1093,17 +1100,19 @@ export class Cfg {
   }
   detector() {
     const b = this.basis();
-    if (b.det === null) b.det = _detector(this.sym, this.freqs, b.win, b.Ere, b.Eim);
+    if (b.det === null) b.det = _detector(this.sym, this.freqs, b.win, b.Ere, b.Eim, this.taper);
     return b.det;
   }
   sub(idx) {
     idx = Array.from(idx);
     return new Cfg(`${this.name}[${idx.length}t]`, idx.map((i) => this.freqs[i]),
-                   idx.map((i) => this.gains[i]), this.sym, idx.map((i) => this.bits[i]));
+                   idx.map((i) => this.gains[i]), this.sym, idx.map((i) => this.bits[i]), this.taper);
   }
 }
 
-export const A_LAYOUT = new Cfg("grid200@5ms", _grid_freqs(400, 8000, 200), new Array(39).fill(1), 240);
+// Rev 8.2: rectangular detector window for the dense layouts (see ndap.py).
+export const A_LAYOUT = new Cfg("grid200@5ms", _grid_freqs(400, 8000, 200), new Array(39).fill(1), 240,
+                                null, 0.0);
 
 // ------------------------------------------------------------ layout machinery
 function _gray_tables(w) {
@@ -1114,16 +1123,20 @@ function _gray_tables(w) {
   return [g, inv];
 }
 
-export const PREAMBLE = 6;
+export const PREAMBLE = 1;
+
+// Schroeder phases: a flat-spectrum, low-crest multisine (see ndap.py).
+function _schroeder(n, sign = 1.0) {
+  const out = new Float64Array(n);
+  for (let k = 0; k < n; k++) out[k] = sign * Math.PI * k * k / Math.max(n, 1);
+  return out;
+}
 
 function _preamble_phases(cfg) {
   const N = cfg.ntones;
   const rows = new Float64Array(PREAMBLE * N);
-  for (let k = 0; k < N; k++) {
-    const phi = ((5 * k) % 8) * (Math.PI / 4);
-    const pat = (k % 8) * (Math.PI / 4);
-    for (let r = 0; r < PREAMBLE; r++) rows[r * N + k] = phi + (r >= 3 ? pat : 0);
-  }
+  const ph = _schroeder(N);
+  for (let r = 0; r < PREAMBLE; r++) rows.set(ph, r * N);
   return rows;
 }
 
@@ -1152,40 +1165,6 @@ function _values_to_stream(vals, cfg) {
   return packbits(bits);
 }
 
-const PREAMBLE_SYMS = PREAMBLE;
-
-function _onset_candidates(x, sym) {
-  const L = x.length;
-  const cs = new Float64Array(L + 1);
-  for (let i = 0; i < L; i++) cs[i + 1] = cs[i] + x[i] * x[i];
-  const step = Math.max(1, Math.floor(sym / 4));
-  const last = L - PREAMBLE * sym;
-  const span = PREAMBLE * sym;
-  const n = last >= 0 ? Math.floor(last / step) + 1 : 0;
-  if (n === 0) throw new Error("attempt to get argmax of an empty sequence");
-  const contrast = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    const o = i * step;
-    const after = cs[Math.min(o + span, L)] - cs[o];
-    const before = cs[o] - cs[Math.max(o - span, 0)];
-    contrast[i] = (after - before) / (after + before + 1e-12);
-  }
-  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => contrast[a] - contrast[b] || a - b).reverse();
-  const cands = [];
-  for (const idx of order) {
-    if (contrast[idx] <= 0) break;
-    const off = idx * step;
-    if (cands.every((c) => Math.abs(off - c) >= sym)) cands.push(off);
-    if (cands.length >= 12) break;
-  }
-  if (cands.length === 0) {
-    let bi = 0;
-    for (let i = 1; i < n; i++) if (contrast[i] > contrast[bi]) bi = i;
-    cands.push(bi * step);
-  }
-  return cands;
-}
-
 // ------------------------------------------------------------ tone sets
 export const GRID100 = Float64Array.from({ length: 77 }, (_, i) => 400.0 + 100.0 * i);
 export const GRID200 = Float64Array.from({ length: 39 }, (_, i) => 400.0 + 200.0 * i);
@@ -1194,23 +1173,23 @@ const A_TONE_IDX = Array.from(GRID200, (f) => roundHalfEven((f - 400) / 100));
 // ------------------------------------------------------------ modes (data)
 export const MODES = {
   A: { name: "A", grid: A_LAYOUT.freqs, gains: Array.from(A_LAYOUT.gains), active: A_LAYOUT.sym,
-       guard: 0, bits: 3, code: "rs", rs_data: 239, rs_nsym: 16, seg_cap: 3400 },
+       guard: 0, bits: 3, code: "rs", rs_data: 239, rs_nsym: 16, seg_cap: 3400, taper: 0.0, scan_step: 4 },
   B: { name: "B", grid: GRID100, gains: new Array(77).fill(1.0), active: 480, guard: 480,
-       bits: 2, code: "rs", rs_data: 191, rs_nsym: 64, seg_cap: 1050 },
+       bits: 2, code: "rs", rs_data: 223, rs_nsym: 32, seg_cap: 1200, taper: 0.0, scan_step: 16 },
   C: { name: "C", grid: GRID200, gains: new Array(39).fill(1.0), active: 960, guard: 480,
-       bits: 2, code: "conv", rs_data: 0, rs_nsym: 0, seg_cap: 105 },
+       bits: 2, code: "conv", rs_data: 0, rs_nsym: 0, seg_cap: 105, taper: 0.25, scan_step: 16 },
 };
 
 export function _sel_cfg(mc, mask, half = null) {
   const idx = half === null ? Array.from({ length: mc.grid.length }, (_, i) => i) : Array.from(half);
   const sel = idx.filter((i) => mask[i]);
   const cfg = new Cfg(`ndap8-${mc.name}`, sel.map((i) => mc.grid[i]), sel.map((i) => mc.gains[i]),
-                      mc.active, new Array(sel.length).fill(mc.bits));
+                      mc.active, new Array(sel.length).fill(mc.bits), mc.taper);
   return [cfg, sel];
 }
 
 function _full_cfg(mc) {
-  return new Cfg(`ndap8-${mc.name}-full`, mc.grid, mc.gains, mc.active, new Array(mc.grid.length).fill(mc.bits));
+  return new Cfg(`ndap8-${mc.name}-full`, mc.grid, mc.gains, mc.active, new Array(mc.grid.length).fill(mc.bits), mc.taper);
 }
 
 // ------------------------------------------------------------ sounding
@@ -1219,20 +1198,20 @@ const SND2_ACT = 960, SND2_GRD = 480, SND2_N = 4;
 const SND1_LEN = SND1_SYM * SND1_N;
 const SND2_LEN = (SND2_ACT + SND2_GRD) * SND2_N;
 export const SND_LEN = SND1_LEN + SND2_LEN;
-const _snd1_cfg = new Cfg("snd100", GRID100, new Array(77).fill(1), SND1_SYM, new Array(77).fill(0));
+const _snd1_cfg = new Cfg("snd100", GRID100, new Array(77).fill(1), SND1_SYM, new Array(77).fill(0), 0.0);
 const _snd2_cfg = new Cfg("snd200", GRID200, new Array(39).fill(1), SND2_ACT, new Array(39).fill(0));
 
-function _snd_phases(ntones, nrows) {
-  const phi = new Float64Array(nrows * ntones), pat = new Float64Array(ntones);
-  for (let k = 0; k < ntones; k++) {
-    const base = ((5 * k) % 8) * (Math.PI / 4);
-    pat[k] = (k % 8) * (Math.PI / 4);
-    for (let r = 0; r < nrows; r++) phi[r * ntones + k] = base + r * pat[k];
-  }
-  return { phi, pat };
+// Sounding chirp-sign sequences: each symbol is an up (+1) or down (-1)
+// Schroeder chirp (non-periodic signs -> one unambiguous correlation peak).
+const SND1_SIGNS = [1, 1, 1, -1, -1, 1, -1, 1];
+const SND2_SIGNS = [1, 1, -1, 1];
+function _snd_phases(ntones, signs) {
+  const phi = new Float64Array(signs.length * ntones);
+  signs.forEach((sg, r) => phi.set(_schroeder(ntones, sg), r * ntones));
+  return { phi };
 }
-const _snd1_phases = () => _snd_phases(77, SND1_N);
-const _snd2_phases = () => _snd_phases(39, SND2_N);
+const _snd1_phases = () => _snd_phases(77, SND1_SIGNS);
+const _snd2_phases = () => _snd_phases(39, SND2_SIGNS);
 
 // real(coeffs @ E.T) * win, for unit-magnitude coefficients exp(1j*phi)
 // on the tone subset idx (others zero).
@@ -1286,10 +1265,20 @@ export function _slots_coeffs(samples, cfg, guard, start, nsym = null) {
   const re = new Float64Array(n * N), im = new Float64Array(n * N);
   const tmp = new Float64Array(sym);
   const { re: Pr, im: Pi } = det;
+  let segs = null;                              // envelope-normalized copy (rev 8.1)
+  if (_ENV.on) {
+    segs = new Float64Array(n * sym);
+    for (let i = 0; i < n; i++) {
+      const base = start + i * slot;
+      for (let t = 0; t < sym && base + t < samples.length; t++) segs[i * sym + t] = samples[base + t];
+    }
+    _divide_envelope(segs, n, sym, slot, cfg);
+  }
   for (let i = 0; i < n; i++) {
     const base = start + i * slot;
     let xs, xo;
-    if (base + sym <= samples.length) { xs = samples; xo = base; }
+    if (segs) { xs = segs; xo = i * sym; }
+    else if (base + sym <= samples.length) { xs = samples; xo = base; }
     else {
       tmp.fill(0);
       for (let t = 0; t < sym && base + t < samples.length; t++) tmp[t] = samples[base + t];
@@ -1307,6 +1296,57 @@ export function _slots_coeffs(samples, cfg, guard, start, nsym = null) {
     }
   }
   return { n, ntones: N, re, im };
+}
+
+// --- slow-envelope normalization (NDAP-8 rev 8.1) -------------------
+// Mirrors _divide_envelope in ndap.py: measure the gain in ~5 ms
+// sub-windows of the active windows (power, corrected for the detector
+// window's taper), smooth over three neighbours, interpolate linearly
+// between sub-window centres, scale to unit median, clamp, divide.
+const _ENV = { on: false };                     // single-threaded: a plain flag
+const ENV_SUB = 240;
+const ENV_GAIN_LIMITS = [0.35, 2.5];
+
+function _divide_envelope(segs, n, sym, slot, cfg) {
+  const m = Math.max(1, Math.round(sym / ENV_SUB));       // Python round(): sym/240 is 1, 2 or 4
+  const sub = Math.trunc(sym / m);
+  const win = cfg.basis().win;
+  const wpow = new Float64Array(m);
+  for (let j = 0; j < m; j++) {
+    let a = 0;
+    for (let t = 0; t < sub; t++) a += win[j * sub + t] ** 2;
+    wpow[j] = a / sub;
+  }
+  const K = n * m;
+  let g = new Float64Array(K), cen = new Float64Array(K);
+  for (let i = 0; i < n; i++) for (let j = 0; j < m; j++) {
+    let a = 0;
+    for (let t = 0; t < sub; t++) a += segs[i * sym + j * sub + t] ** 2;
+    g[i * m + j] = Math.sqrt(Math.max(a / sub / wpow[j], 1e-18));
+    cen[i * m + j] = i * slot + (j + 0.5) * sub;
+  }
+  if (K >= 3) {
+    const sm = new Float64Array(K);
+    for (let k = 0; k < K; k++) {
+      const a = g[Math.max(0, k - 1)], b = g[k], c = g[Math.min(K - 1, k + 1)];
+      sm[k] = 0.25 * a + 0.5 * b + 0.25 * c;
+    }
+    g = sm;
+  }
+  const sorted = Float64Array.from(g).sort();
+  const med = K % 2 ? sorted[(K - 1) / 2] : 0.5 * (sorted[K / 2 - 1] + sorted[K / 2]);
+  if (!(med > 0)) return;
+  for (let k = 0; k < K; k++) g[k] = Math.min(ENV_GAIN_LIMITS[1], Math.max(ENV_GAIN_LIMITS[0], g[k] / med));
+  let j = 0;                                                // np.interp walk (positions ascend)
+  for (let i = 0; i < n; i++) for (let t = 0; t < sym; t++) {
+    const pos = i * slot + t + 0.5;
+    while (j < K - 2 && cen[j + 1] <= pos) j++;
+    let e;
+    if (pos <= cen[0]) e = g[0];
+    else if (pos >= cen[K - 1]) e = g[K - 1];
+    else e = g[j] + (g[j + 1] - g[j]) * (pos - cen[j]) / (cen[j + 1] - cen[j]);
+    segs[i * sym + t] /= e;
+  }
 }
 
 // wrapped phase differences between consecutive rows -> Float64Array((n-1)*N)
@@ -1449,25 +1489,37 @@ function _modulate_bits_g(bits, cfg, guard, pre_n = PREAMBLE) {
 }
 
 // ------------------------------------------------- framing (one RS layer)
+// Rev 8.2: shortened, evenly split RS blocks (see ndap.py _rs_plan).
 const HDR_DATA = 9, HDR_NSYM = 16;
 const HDR_LEN = HDR_DATA + HDR_NSYM;
 const CHUNK = 400;
 const STRIDE = CHUNK + HDR_LEN;
 const FLAG_COMPRESSED = 0x01;
+const MAX_STORED = 1 << 20;
+
+export function _rs_plan(slen, blk_data) {
+  const total = slen + 4;
+  const nb = Math.ceil(total / blk_data);
+  return [nb, Math.ceil(total / nb)];
+}
+
+export function _rs_stream_len(slen, blk_data, blk_nsym) {
+  const [nb, k] = _rs_plan(slen, blk_data);
+  const body = nb * (k + blk_nsym);
+  return body + HDR_LEN * Math.ceil(body / CHUNK);
+}
 
 export function _frame_rs(stored, flags, blk_data, blk_nsym) {
   const crc = crc32(stored);
-  const body = concatBytes(stored, be32(crc));
+  const [nb, k] = _rs_plan(stored.length, blk_data);
+  const body = new Uint8Array(nb * k);
+  body.set(concatBytes(stored, be32(crc)));
   const blocks = [];
-  for (let i = 0; i < body.length; i += blk_data) {
-    const chunk = new Uint8Array(blk_data);
-    chunk.set(body.subarray(i, i + blk_data));
-    blocks.push(rs_encode(chunk, blk_nsym));
-  }
-  const nb = blocks.length;
-  const stream = new Uint8Array(255 * nb);
+  for (let i = 0; i < nb; i++) blocks.push(rs_encode(body.subarray(i * k, (i + 1) * k), blk_nsym));
+  const n = k + blk_nsym;
+  const stream = new Uint8Array(n * nb);
   let p = 0;
-  for (let i = 0; i < 255; i++) for (let b = 0; b < nb; b++) stream[p++] = blocks[b][i];
+  for (let i = 0; i < n; i++) for (let b = 0; b < nb; b++) stream[p++] = blocks[b][i];
   const hdr = concatBytes(Uint8Array.of(0x4e, 0x38), be32(stored.length), be16(nb), Uint8Array.of(flags));
   const hdr_enc = rs_encode(hdr, HDR_NSYM);
   const parts = [];
@@ -1475,43 +1527,46 @@ export function _frame_rs(stored, flags, blk_data, blk_nsym) {
   return concatBytes(...parts);
 }
 
-function _read_header_rs(stream, off) {
+function _read_header_rs(stream, off, blk_data) {
   let cand;
   try { cand = rs_decode(stream.subarray(off, off + HDR_LEN), HDR_NSYM); } catch (e) { return null; }
   if (cand.length === HDR_DATA && cand[0] === 0x4e && cand[1] === 0x38) {
     const slen = rd32(cand, 2), nb = rd16(cand, 6), flags = cand[8];
-    if (slen < 10_000_000 && nb > 0 && nb < 10000 && (flags & ~FLAG_COMPRESSED) === 0) return [slen, nb, flags];
+    if (slen < MAX_STORED && (flags & ~FLAG_COMPRESSED) === 0 && nb === _rs_plan(slen, blk_data)[0]) return [slen, nb, flags];
   }
   return null;
 }
 
-export function _unframe_rs(stream, blk_data, blk_nsym) {
+export function _unframe_rs(stream, blk_data, blk_nsym, expect_slen = null) {
   let hdr = null;
   for (let off = 0; off < Math.max(1, stream.length - HDR_LEN); off += STRIDE) {
-    hdr = _read_header_rs(stream, off);
+    hdr = _read_header_rs(stream, off, blk_data);
     if (hdr !== null) break;
   }
   if (hdr === null) throw new Error("payload header unrecoverable");
   const [slen, nb, flags] = hdr;
+  if (expect_slen !== null && slen !== expect_slen) throw new Error("payload header disagrees with the mini-header");
+  const k = _rs_plan(slen, blk_data)[1];
+  const n = k + blk_nsym;
   const parts = [];
   let have = 0, pos = 0;
-  while (pos + HDR_LEN <= stream.length && have < nb * 255) {
+  while (pos + HDR_LEN <= stream.length && have < nb * n) {
     pos += HDR_LEN;
     const piece = stream.subarray(pos, pos + CHUNK);
     parts.push(piece); have += piece.length;
     pos += CHUNK;
   }
-  const data = concatBytes(...parts).subarray(0, nb * 255);
-  if (data.length < nb * 255) throw new Error("payload stream truncated");
-  const blocks = Array.from({ length: nb }, () => new Uint8Array(255));
+  const data = concatBytes(...parts).subarray(0, nb * n);
+  if (data.length < nb * n) throw new Error("payload stream truncated");
+  const blocks = Array.from({ length: nb }, () => new Uint8Array(n));
   let idx = 0;
-  for (let i = 0; i < 255; i++) for (let b = 0; b < nb; b++) blocks[b][i] = data[idx++];
+  for (let i = 0; i < n; i++) for (let b = 0; b < nb; b++) blocks[b][i] = data[idx++];
   const bodyParts = blocks.map((blk) => rs_decode(blk, blk_nsym));
   const body = concatBytes(...bodyParts);
   const stored = body.slice(0, slen);
-  if (body.length < slen + 4) throw new Error("unpack requires a buffer of 4 bytes");
   const crc_stored = rd32(body, slen);
   if (crc32(stored) !== crc_stored) throw new Error("CRC-32 mismatch after RS decode");
+  for (let i = slen + 4; i < body.length; i++) if (body[i] !== 0) throw new Error("non-zero block padding after RS decode");
   return [stored, flags];
 }
 
@@ -1532,9 +1587,16 @@ export function _conv_info(chunk) {
   return concatBytes(info, be32(crc32(info)));
 }
 
+// The length the mini-header reports: the exact stored-byte count of the
+// section (rev 8.2), so every section's length is known from the header.
 export function _seg_stored_len(mc, chunk) {
   if (mc.code === "conv") return _conv_info(chunk).length;
-  return chunk.length;
+  return _stored_of(chunk)[0].length;
+}
+
+function _section_nbits(mc, seglen) {
+  if (mc.code === "rs") return 8 * _rs_stream_len(seglen, mc.rs_data, mc.rs_nsym);
+  return CODE_GENS.length * (seglen * 8 + 6);
 }
 
 export function _encode_section(mc, chunk, mask, sub_cfg = null) {
@@ -1562,17 +1624,19 @@ export function _decode_section(mc, samples, start, seglen, mask, chan = null) {
   let proj, col_idx, cfg;
   if (chan !== null) [proj, col_idx, cfg] = chan;
   else { cfg = _sel_cfg(mc, mask)[0]; proj = cfg; col_idx = null; }
+  const nbits = _section_nbits(mc, seglen);
+  const ndata = Math.ceil(nbits / cfg.bits_per_sym);
   if (mc.code === "rs") {
-    let coeffs = _slots_coeffs(samples, proj, mc.guard, start);
+    let coeffs = _slots_coeffs(samples, proj, mc.guard, start, PREAMBLE + ndata);
     if (col_idx !== null) coeffs = _cols(coeffs, col_idx);
     const vals = _values_from_coeffs(coeffs, cfg, PREAMBLE);
     const stream = _values_to_stream(vals, cfg);
-    const [stored, flags] = _unframe_rs(stream, mc.rs_data, mc.rs_nsym);
+    const [stored, flags] = _unframe_rs(stream, mc.rs_data, mc.rs_nsym, seglen);
     return _unstored_of(stored, flags);
   }
   const info_len = seglen;
-  const coded_len = CODE_GENS.length * (info_len * 8 + 6);
-  const nsym = PREAMBLE + Math.ceil(coded_len / cfg.bits_per_sym) + 2;
+  const coded_len = nbits;
+  const nsym = PREAMBLE + ndata + 2;
   let coeffs = _slots_coeffs(samples, proj, mc.guard, start, nsym);
   if (col_idx !== null) coeffs = _cols(coeffs, col_idx);
   const llrs = _qpsk_llrs(coeffs);
@@ -1587,19 +1651,54 @@ export function _decode_section(mc, samples, start, seglen, mask, chan = null) {
   return _unstored_of(body.subarray(1), body[0]);
 }
 
-export function _section_samples(mc, chunk, seglen, mask, chan = null) {
+const ALIGN_SYMS = 64;                 // data symbols the alignment metric uses
+const ALIGN_RADIUS = 8;                // per-section timing search, samples
+
+// Timing-alignment metric (mirrors ndap.py _align_error): mean squared
+// distance of the measured differential phases to their nearest
+// constellation points over a section's first ALIGN_SYMS data symbols.
+function _align_error(mc, samples, start, mask, chan = null) {
+  let proj, col_idx, cfg;
+  if (chan !== null) [proj, col_idx, cfg] = chan;
+  else { cfg = _sel_cfg(mc, mask)[0]; proj = cfg; col_idx = null; }
+  let co = _slots_coeffs(samples, proj, mc.guard, start, PREAMBLE + ALIGN_SYMS);
+  if (col_idx !== null) co = _cols(co, col_idx);
+  if (co.n < 3) return Infinity;
+  const dp = _dphi(co), N = co.ntones, nd = co.n - 1;
+  let sum = 0;
+  for (let r = 0; r < nd; r++) {
+    for (let k = 0; k < N; k++) {
+      const step = 2 * Math.PI / (1 << cfg.bits[k]);
+      const d = dp[r * N + k];
+      const e = d - roundHalfEven(d / step) * step;
+      sum += e * e;
+    }
+  }
+  return sum / (nd * N);
+}
+
+function _align_offset(mc, samples, start, mask, chan = null, radius = ALIGN_RADIUS) {
+  let best = null, best_d = 0;
+  const ds = [];
+  for (let d = -radius; d <= radius; d++) ds.push(d);
+  ds.sort((a, b) => Math.abs(a) - Math.abs(b) || a - b);   // stable by |d|; python sorted() keeps -d first
+  for (const d of ds) {
+    if (start + d < 0) continue;
+    const e = _align_error(mc, samples, start + d, mask, chan);
+    if (best === null || e < best - 1e-12) { best = e; best_d = d; }
+  }
+  return best_d;
+}
+
+export function _section_samples(mc, seglen, mask, chan = null) {
   const bps = chan !== null ? chan[2].bits_per_sym : _sel_cfg(mc, mask)[0].bits_per_sym;
-  let nbits;
-  if (mc.code === "rs") {
-    const [stored, flags] = _stored_of(chunk);
-    nbits = _frame_rs(stored, flags, mc.rs_data, mc.rs_nsym).length * 8;
-  } else nbits = CODE_GENS.length * (seglen * 8 + 6);
-  const nsyms = PREAMBLE + Math.ceil(nbits / bps);
+  const nsyms = PREAMBLE + Math.ceil(_section_nbits(mc, seglen) / bps);
   return nsyms * (mc.active + mc.guard);
 }
 
 // ------------------------------------------------------------ mini-header
-export const VERSION = 8;
+// Wire-format revision marker (rev 8.2): byte 2 of every mini-header.
+export const WIRE_REV = 0x82;
 export const MINI_INFO = 31;
 const MINI_GENS = CODE_GENS;
 const MINI_CODED_BITS = MINI_GENS.length * (MINI_INFO * 8 + 6);     // 762
@@ -1622,7 +1721,6 @@ function _mask_bytes(mask) {
 
 function _mask_from_bytes(mode, raw) {
   const n = { A: 39, B: 77, C: 39 }[mode];
-  if (mode === "A") return new Array(n).fill(1);
   return Array.from({ length: n }, (_, i) => ((raw[i >> 3] >> (7 - (i % 8))) & 1 ? 1 : 0));
 }
 
@@ -1641,11 +1739,21 @@ export function check_phrase(session, payload_crc32, secret, digits = 4) {
   return (n % 10n ** BigInt(digits)).toString().padStart(digits, "0");
 }
 
+// A CRC-valid header of another wire revision: loud, named, never a mis-decode.
+export class RevisionError extends Error {
+  constructor(rev, expected = WIRE_REV) {
+    super(`NDAP-8 wire revision 0x${rev.toString(16).padStart(2, "0")} is not supported by this decoder ` +
+          `(speaks 0x${expected.toString(16).padStart(2, "0")}, rev 8.2): format mismatch`);
+    this.name = "RevisionError";
+    this.rev = rev; this.expected = expected;
+  }
+}
+
 export function _mini_info_bytes(mode, session, idx, total, seglen, mask,
                                  final = false, token = null, next_speaker = 0) {
   const flags = (final ? FLAG_FINAL : 0) | (token ? FLAG_TOKEN : 0) | ((next_speaker & 0x03) << 2);
   const raw = concatBytes(
-    Uint8Array.of(0x4e, 0x38), Uint8Array.of(VERSION), Uint8Array.of({ A: 0, B: 1, C: 2 }[mode]),
+    Uint8Array.of(0x4e, 0x38), Uint8Array.of(WIRE_REV), Uint8Array.of({ A: 0, B: 1, C: 2 }[mode]),
     be16(session), Uint8Array.of(idx, total), Uint8Array.of(flags), be32(seglen),
     _mask_bytes(mask), token ? token : new Uint8Array(6));
   if (raw.length !== MINI_INFO - 2) throw new Error(`mini-header length ${raw.length}`);
@@ -1655,13 +1763,15 @@ export function _mini_info_bytes(mode, session, idx, total, seglen, mask,
 export function _mini_parse(raw) {
   if (raw.length !== MINI_INFO || raw[0] !== 0x4e || raw[1] !== 0x38) return null;
   if (rd16(raw, 29) !== _crc16(raw.subarray(0, 29))) return null;
-  if (raw[2] !== VERSION) return null;
+  if (raw[2] !== WIRE_REV) throw new RevisionError(raw[2]);
   const mode = { 0: "A", 1: "B", 2: "C" }[raw[3]];
   if (mode === undefined) return null;
   const seglen = rd32(raw, 9);
-  if (seglen >= 10_000_000) return null;
+  if (seglen >= MAX_STORED) return null;
+  if (raw[7] === 0 || raw[6] >= raw[7]) return null;     // impossible index/count
   const flags = raw[8];
-  return { mode, version: raw[2], session: rd16(raw, 4), index: raw[6], total: raw[7], seglen,
+  if ((flags & 0xF0) || (!(flags & FLAG_TOKEN) && raw.subarray(23, 29).some((v) => v !== 0))) return null;
+  return { mode, version: raw[2], wire_rev: raw[2], session: rd16(raw, 4), index: raw[6], total: raw[7], seglen,
            flags, final: !!(flags & FLAG_FINAL), next_speaker: (flags >> 2) & 0x03,
            token: flags & FLAG_TOKEN ? raw.slice(23, 29) : null,
            mask: _mask_from_bytes(mode, raw.subarray(13, 23)) };
@@ -1768,9 +1878,9 @@ export function _analyze_at(samples, start, idx1 = null, idx2 = null) {
   return ana;
 }
 
-export const THR_P10 = { A: 16.0, B: -12.0, C: 5.0 };
-export const B_IMPAIRED_MEDIAN_DB = 25.0;
-export const B_IMPAIRED_MAX_TONES = 47;
+// Rev 8.2: A's and B's thresholds re-based on the orthogonal detector
+// (AWGN calibration; C carried over from 8.1 — see ndap.py THR_P10).
+export const THR_P10 = { A: 22.0, B: 18.0, C: 5.0 };
 
 export function recommend_mode(ana) {
   if (ana.A.p10_snr_db >= THR_P10.A) return "A";
@@ -1806,17 +1916,6 @@ export function mask_from_analysis(ana, mode) {
     for (const i of order.slice(order.length - k)) keep[i] = true;
     bad = keep.map((v) => !v);
   }
-  if (mode === "B") {
-    const finite = Array.from(snr).filter((v) => !Number.isNaN(v));
-    if (median(finite) < B_IMPAIRED_MEDIAN_DB) {
-      const active = bad.filter((b) => !b).length;
-      if (active > B_IMPAIRED_MAX_TONES) {
-        const order = argsort(score());
-        const act = order.filter((i) => !bad[i]);
-        for (const i of act.slice(0, active - B_IMPAIRED_MAX_TONES)) bad[i] = true;
-      }
-    }
-  }
   return bad.map((b) => (b ? 0 : 1));
 }
 
@@ -1846,55 +1945,13 @@ export function analyze_channel(samples) {
 }
 
 // ------------------------------------------------------------ finder
-export function _sounding_score(samples, off, idx1 = null) {
-  if (idx1 === null) idx1 = Array.from({ length: 77 }, (_, i) => i);
-  const co = _slots_coeffs(samples, _snd1_cfg, 0, off, SND1_N);
-  if (co.n < SND1_N) return -1.0;
-  const { pat } = _snd1_phases();
-  const N = co.ntones;
-  let sum = 0, cnt = 0;
-  const prevPh = new Float64Array(idx1.length);
-  idx1.forEach((k, a) => { prevPh[a] = Math.atan2(co.im[k], co.re[k]); });
-  for (let r = 1; r < SND1_N; r++) {
-    idx1.forEach((k, a) => {
-      const ph = Math.atan2(co.im[r * N + k], co.re[r * N + k]);
-      const d = ph - prevPh[a];
-      const dphi = Math.atan2(Math.sin(d), Math.cos(d));
-      sum += Math.cos(dphi - pat[k]); cnt++;
-      prevPh[a] = ph;
-    });
-  }
-  return sum / cnt;
-}
-
-export function _refined_candidates(samples, idx1 = null) {
-  const x = samples;
-  if (x.length < SND_LEN + MINI_LEN) return [0];
-  const cands = _onset_candidates(x, SND1_SYM);
-  const scored = [];
-  for (const cand of cands) {
-    const lo = Math.max(0, cand - SND1_SYM);
-    const hi = Math.min(x.length - SND1_LEN, cand + SND1_SYM);
-    if (hi < lo) continue;
-    let loc_off = cand, loc_sc = -2.0;
-    for (let off = lo; off <= hi; off += 8) {
-      const sc = _sounding_score(x, off, idx1);
-      if (sc > loc_sc) { loc_sc = sc; loc_off = off; }
-    }
-    for (let off = Math.max(lo, loc_off - 8); off <= Math.min(hi, loc_off + 8); off++) {
-      const sc = _sounding_score(x, off, idx1);
-      if (sc > loc_sc) { loc_sc = sc; loc_off = off; }
-    }
-    scored.push([loc_sc, loc_off]);
-  }
-  scored.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
-  const out = [];
-  for (const [, off] of scored) if (out.every((o) => Math.abs(off - o) >= SND1_SYM)) out.push(off);
-  return out.length ? out : [0];
-}
-
+// Start of the sounding: the strongest normalized cross-correlation peak
+// (needs no mini-header after it). Throws when no peak clears the noise
+// floor — analyze_channel turns that into the degenerate analysis.
 export function _find_sounding_offset(samples, idx1 = null) {
-  return _refined_candidates(samples, idx1)[0];
+  const peaks = _ncc_peaks(samples, 1, 0);
+  if (!peaks.length) throw new Error("no sounding found in the recording");
+  return peaks[0][1];
 }
 
 function _seg0_check(x, sec_start, mini, chan = null) {
@@ -1904,29 +1961,150 @@ function _seg0_check(x, sec_start, mini, chan = null) {
   } catch (e) { return false; }
 }
 
-function _refine_start(x, off, mini, mini_cfg, full_cfg = null, col_idx = null, chan = null) {
+// Returns [start, mini, verified]: verified is true when segment 0's payload
+// fully decoded somewhere in the scan.
+function _refine_start_checked(x, off, mini, mini_cfg, full_cfg = null, col_idx = null, chan = null) {
   const mini_len = _mini_len(mini_cfg);
   const good = [];
-  for (let delta = -64; delta < 65; delta += 4) {
+  // A's timing plateau is only ~+-5 samples wide: scanned in steps of 4;
+  // the guarded modes' plateaus are >= +-60 samples: steps of 16.
+  const step = MODES[mini.mode].scan_step;
+  for (let delta = -64; delta < 65; delta += step) {
     const cand = off + delta;
     if (cand < 0) continue;
     if (_seg0_check(x, cand + SND_LEN + mini_len, mini, chan)) good.push(delta);
   }
-  if (!good.length) return [off, mini];
-  const delta = good[Math.floor(good.length / 2)];
-  if (delta === 0) return [off, mini];
+  if (!good.length) return [off, mini, false];
+  let delta = good[Math.floor(good.length / 2)];
+  if (MODES[mini.mode].guard === 0) {
+    // unguarded mode (A): the plateau is only a few samples wide — take the
+    // alignment metric's minimum around its centre if segment 0 still decodes.
+    const sec0 = off + delta + SND_LEN + mini_len;
+    const d2 = _align_offset(MODES[mini.mode], x, sec0, mini.mask, chan);
+    if (d2 && _seg0_check(x, sec0 + d2, mini, chan)) delta += d2;
+  }
+  if (delta === 0) return [off, mini, true];
   const m2 = _mini_decode(x, off + delta + SND_LEN, mini_cfg, full_cfg, col_idx);
-  if (m2 === null || m2.index !== 0) return [off, mini];
-  return [off + delta, m2];
+  if (m2 === null || m2.index !== 0) return [off, mini, true];
+  return [off + delta, m2, true];
 }
 
-function _find_burst(samples, mini_cfg = _mini_cfg, full_cfg = null, col_idx = null) {
-  const x = samples;
-  for (const off of _refined_candidates(x)) {
-    const mini = _mini_decode(x, off + SND_LEN, mini_cfg, full_cfg, col_idx);
-    if (mini !== null && mini.index === 0) return _refine_start(x, off, mini, mini_cfg, full_cfg);
+function _refine_start(x, off, mini, mini_cfg, full_cfg = null, col_idx = null, chan = null) {
+  return _refine_start_checked(x, off, mini, mini_cfg, full_cfg, col_idx, chan).slice(0, 2);
+}
+
+// --- correlation acquisition (NDAP-8 rev 8.1) -------------------------
+// Mirrors ndap.py: normalized cross-correlation against the known
+// sounding, ranked peaks, each tried at a ladder of small offsets until
+// a mini-header validates. The idea (sync by normalized cross-correlation
+// with an offset retry ladder) is credited to NDAP-8-P's receiver.
+const ACQ_PEAKS = 6;
+const ACQ_LADDER = [0, -8, 8, -16, 16, -32, 32, -64, 64, -128, 128, -240, 240];
+const ACQ_MIN_NCC = 0.02;
+let _SND_REF = null;
+
+function _snd_reference() {
+  if (_SND_REF === null) {
+    const r = Float64Array.from(_sounding_audio());
+    let mean = 0;
+    for (let i = 0; i < r.length; i++) mean += r[i];
+    mean /= r.length;
+    let nrm = 0;
+    for (let i = 0; i < r.length; i++) { r[i] -= mean; nrm += r[i] * r[i]; }
+    nrm = Math.sqrt(nrm);
+    for (let i = 0; i < r.length; i++) r[i] /= nrm;
+    _SND_REF = r;
   }
-  throw new Error("no NDAP-8 burst found (mini-header unrecoverable)");
+  return _SND_REF;
+}
+
+// In-place iterative radix-2 complex FFT (n a power of two).
+function _fft(re, im, inverse) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (inverse ? 2 : -2) * Math.PI / len, half = len >> 1;
+    const wr = new Float64Array(half), wi = new Float64Array(half);
+    for (let k = 0; k < half; k++) { wr[k] = Math.cos(ang * k); wi[k] = Math.sin(ang * k); }
+    for (let i = 0; i < n; i += len) {
+      for (let k = 0; k < half; k++) {
+        const a = i + k, b = a + half;
+        const tr = re[b] * wr[k] - im[b] * wi[k], ti = re[b] * wi[k] + im[b] * wr[k];
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+      }
+    }
+  }
+  if (inverse) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+}
+
+export function _ncc_peaks(samples, n_peaks = ACQ_PEAKS, tail = null) {
+  const x = samples, ref = _snd_reference(), L = ref.length;
+  if (tail === null) tail = MINI_LEN;
+  if (x.length < L + tail) return [];
+  const last = x.length - L - tail;
+  if (last < 0) return [];
+  let n = 1;
+  while (n < x.length + L) n <<= 1;
+  const ar = new Float64Array(n), ai = new Float64Array(n);
+  ar.set(x);
+  const br = new Float64Array(n), bi = new Float64Array(n);
+  br.set(ref);
+  _fft(ar, ai, false); _fft(br, bi, false);
+  for (let i = 0; i < n; i++) {                           // A * conj(B)
+    const r = ar[i] * br[i] + ai[i] * bi[i], m = ai[i] * br[i] - ar[i] * bi[i];
+    ar[i] = r; ai[i] = m;
+  }
+  _fft(ar, ai, true);
+  const cs = new Float64Array(x.length + 1), cs2 = new Float64Array(x.length + 1);
+  for (let i = 0; i < x.length; i++) { cs[i + 1] = cs[i] + x[i]; cs2[i + 1] = cs2[i] + x[i] * x[i]; }
+  const ncc = new Float64Array(last + 1);
+  for (let k = 0; k <= last; k++) {
+    const s1 = cs[k + L] - cs[k], s2 = cs2[k + L] - cs2[k];
+    ncc[k] = ar[k] / Math.sqrt(Math.max(s2 - s1 * s1 / L, 1e-12));
+  }
+  const order = Array.from(ncc.keys()).sort((p, q) => ncc[q] - ncc[p] || p - q);
+  const out = [];
+  for (const k of order) {
+    if (ncc[k] < ACQ_MIN_NCC || out.length >= n_peaks) break;
+    if (out.every(([, o]) => Math.abs(k - o) >= SND1_SYM)) out.push([ncc[k], k]);
+  }
+  return out;
+}
+
+function _find_burst_xcorr(samples, mini_cfg = _mini_cfg, full_cfg = null, col_idx = null) {
+  // A validating mini-header is necessary, not sufficient (it tolerates 100+
+  // samples of start error): each one is refined against segment 0's payload,
+  // and the ladder skips offsets inside an already-scanned +-64 window until
+  // one verifies. If none does, the first validating candidate is returned.
+  const x = samples;
+  let fallback = null;
+  for (const [, peak] of _ncc_peaks(x)) {
+    const scanned = [];
+    for (const d of ACQ_LADDER) {
+      const off = peak + d;
+      if (off < 0 || off + SND_LEN + _mini_len(mini_cfg) > x.length) continue;
+      if (scanned.some((o) => Math.abs(off - o) <= 56)) continue;
+      const mini = _mini_decode(x, off + SND_LEN, mini_cfg, full_cfg, col_idx);
+      if (mini === null || mini.index !== 0) continue;
+      scanned.push(off);
+      const [st, m2, verified] = _refine_start_checked(x, off, mini, mini_cfg, full_cfg, col_idx);
+      if (verified) return [st, m2];
+      if (fallback === null) fallback = [st, m2];
+    }
+  }
+  if (fallback !== null) return fallback;
+  throw new Error("no NDAP-8 burst found (correlation acquisition)");
+}
+
+// Returns [start, mini] for segment 0 by correlation acquisition. Fails
+// loudly (Error; RevisionError for a foreign wire revision).
+function _find_burst(samples, mini_cfg = _mini_cfg, full_cfg = null, col_idx = null) {
+  return _find_burst_xcorr(samples, mini_cfg, full_cfg, col_idx);
 }
 
 // ------------------------------------------------------------ segmentation
@@ -1990,15 +2168,21 @@ function _walk_segments(x, start, mini0, mini_cfg = _mini_cfg, full_cfg = null, 
       break;
     }
     if (mini.index === total - 1 && mini.final) final_seen = true;
-    const sec_start = off + mini_len;
+    let sec_start = off + mini_len;
+    if (mc.guard === 0) sec_start += _align_offset(mc, x, sec_start, mask, chan);   // drift tracking
     try {
       const chunk = _decode_section(mc, x, sec_start, mini.seglen, mask, chan);
       segments.push({ index: idx, ok: true, error: null });
       chunks.set(idx, chunk);
-      off = sec_start + _section_samples(mc, chunk, mini.seglen, mask, chan);
+      off = sec_start + _section_samples(mc, mini.seglen, mask, chan);
     } catch (e) {
+      if (e instanceof RevisionError) throw e;
       segments.push({ index: idx, ok: false, error: `${e.name}: ${e.message}` });
-      idx += 1; mini = null; off = sec_start;
+      // rev 8.2: the section length is known from the validated mini-header,
+      // so the chain survives a failed section.
+      off = sec_start + _section_samples(mc, mini.seglen, mask, chan);
+      idx += 1;
+      mini = idx < total ? _mini_decode(x, off, mini_cfg, full_cfg, col_idx) : null;
       continue;
     }
     idx += 1;
@@ -2027,13 +2211,19 @@ function randomSession() {
   return (b[0] << 8) | b[1];
 }
 
-// opts: { analysis, session_id, house_secret, next_speaker }
+// opts: { analysis, session_id, house_secret, next_speaker, tone_mask }
 export function encode_adaptive(data, mode, opts = {}) {
-  const { analysis = null, house_secret = null, next_speaker = 0 } = opts;
+  const { analysis = null, house_secret = null, next_speaker = 0, tone_mask = null } = opts;
   let { session_id = null } = opts;
   if (!(mode in MODES)) throw new Error(`unknown mode '${mode}'`);
   const mc = MODES[mode];
-  const mask = analysis !== null ? mask_from_analysis(analysis, mode) : new Array(mc.grid.length).fill(1);
+  let mask;
+  if (tone_mask !== null) {
+    mask = Array.from(tone_mask, (m) => (m ? 1 : 0));
+    if (mask.length !== mc.grid.length || !mask.some((m) => m)) {
+      throw new Error("tone_mask must cover the mode's grid and keep at least one tone");
+    }
+  } else mask = analysis !== null ? mask_from_analysis(analysis, mode) : new Array(mc.grid.length).fill(1);
   if (session_id === null) session_id = randomSession();
   const token = house_secret !== null ? house_token(session_id, crc32(data), house_secret) : null;
   const chunks = _split_work(data, mc);
@@ -2062,15 +2252,38 @@ export function encode_auto(data, sounding_samples) {
   return [encode_adaptive(data, mode, { analysis: ana }), mode];
 }
 
+function _decode_attempt(x, start, norm) {
+  const prev = _ENV.on;
+  _ENV.on = norm;
+  try {
+    const mini0 = _mini_decode(x, start + SND_LEN);
+    if (mini0 === null || mini0.index !== 0) throw new Error("mini-header unrecoverable at given start");
+    const rep = _walk_segments(x, start, mini0);
+    rep.start = start;
+    rep.envelope_normalized = norm;
+    return rep;
+  } finally { _ENV.on = prev; }
+}
+
+// Receiver flow (rev 8.2), every step CRC-gated, first full success wins:
+// (1) correlation acquisition, raw samples; (2) the same start with the
+// slow envelope divided out. If nothing fully decodes, the attempt with the
+// most good segments is reported (ok=false). A CRC-valid header of another
+// wire revision throws RevisionError.
 export function decode_adaptive_report(samples, start = null, house_secret = null) {
   const x = samples instanceof Float64Array ? samples : Float64Array.from(samples);
-  let mini0;
-  if (start === null) [start, mini0] = _find_burst(x);
-  else {
-    mini0 = _mini_decode(x, start + SND_LEN);
-    if (mini0 === null || mini0.index !== 0) throw new Error("mini-header unrecoverable at given start");
+  let best = null, first_err = null;
+  const st = start !== null ? start : _find_burst(x)[0];
+  for (const norm of [false, true]) {
+    let rep;
+    try { rep = _decode_attempt(x, st, norm); }
+    catch (e) { if (e instanceof RevisionError) throw e; first_err = first_err || e; continue; }
+    rep.acquisition = start !== null ? "given" : "xcorr";
+    if (rep.ok) { best = rep; break; }
+    if (best === null || rep.ok_segments.length > best.ok_segments.length) best = rep;
   }
-  const rep = _walk_segments(x, start, mini0);
+  if (best === null) throw first_err;
+  const rep = best;
   if (rep.ok && house_secret !== null && rep.house_token) {
     const expect = house_token(rep.session, crc32(rep.data), house_secret);
     rep.house_token_ok = bytesEqual(expect, rep.house_token);
@@ -2087,6 +2300,79 @@ export function decode_adaptive(samples, start = null) {
 export const decode_auto = decode_adaptive;
 export const encode_fast = encode_adaptive;
 export const decode_fast = decode_adaptive;
+
+// ------------------------------------------------------- expression layer
+// Optional, sender-side, data-free (SPEC section 19); mirrors add_expression
+// in ndap.py. Bookend whistles before/after the burst plus a gentle slow
+// amplitude contour. There is deliberately no parameter that warps the
+// burst's own frequency or time base.
+export const EXPR_PRE = [[660.0, 880.0, 0.14], [880.0, 1175.0, 0.16]];
+export const EXPR_POST = [[1175.0, 880.0, 0.14], [880.0, 587.0, 0.20]];
+export const EXPR_LIMITS = {
+  prosody_depth_max: 0.40, prosody_hz_max: 8.0, phrase_freq_hz: [200.0, 4000.0],
+  phrase_max_s: 1.5, gap_min_s: 0.10, gap_max_s: 1.0, bookend_level_max: 0.85,
+};
+
+function _whistle(phrase, level) {
+  const notes = [];
+  let ph = 0.0, total = 0;
+  for (const [f0, f1, dur] of phrase) {
+    const n = Math.round(dur * SR);
+    if (n <= 0) continue;
+    const note = new Float64Array(n);
+    let acc = 0;                                  // cumulative sum of the frequency ramp
+    for (let i = 0; i < n; i++) {
+      const f = n > 1 ? f0 + (f1 - f0) * i / (n - 1) : f0;
+      acc += f;
+      note[i] = Math.sin(ph + 2 * Math.PI * acc / SR);
+    }
+    ph = (ph + 2 * Math.PI * acc / SR) % (2 * Math.PI);
+    const k = Math.min(n >> 1, Math.trunc(0.012 * SR));
+    for (let i = 0; i < k; i++) {
+      const r = 0.5 - 0.5 * Math.cos(Math.PI * i / k);
+      note[i] *= r; note[n - 1 - i] *= r;
+    }
+    notes.push(note); total += n;
+  }
+  const out = new Float64Array(total);
+  let o = 0;
+  for (const note of notes) { for (let i = 0; i < note.length; i++) out[o + i] = level * note[i]; o += note.length; }
+  return out;
+}
+
+export function add_expression(samples, opts = {}) {
+  const { bookends = true, pre = EXPR_PRE, post = EXPR_POST, prosody_depth = 0.25,
+          prosody_hz = 2.0, prosody_phase = 0.0, gap_s = 0.15, bookend_level = 0.6 } = opts;
+  const L = EXPR_LIMITS;
+  if (!(prosody_depth >= 0 && prosody_depth <= L.prosody_depth_max)) throw new Error("prosody_depth outside the Expression Layer limit");
+  if (!(prosody_hz >= 0 && prosody_hz <= L.prosody_hz_max)) throw new Error("prosody_hz outside the Expression Layer limit");
+  if (!(gap_s >= L.gap_min_s && gap_s <= L.gap_max_s)) throw new Error("gap_s outside the Expression Layer limit");
+  if (!(bookend_level >= 0 && bookend_level <= L.bookend_level_max)) throw new Error("bookend_level outside the Expression Layer limit");
+  const x = samples;
+  const body = new Float64Array(x.length);
+  let peak = 0;
+  for (let i = 0; i < x.length; i++) {
+    const g = 1.0 - prosody_depth * (0.5 - 0.5 * Math.cos(2 * Math.PI * prosody_hz * (i / SR) + prosody_phase));
+    body[i] = x[i] * g;
+    if (Math.abs(x[i]) > peak) peak = Math.abs(x[i]);
+  }
+  if (!bookends) return body;
+  if (!x.length) peak = 1.0;
+  const [lo, hi] = L.phrase_freq_hz;
+  const parts = [];
+  for (const phrase of [pre, post]) {
+    const total = phrase.reduce((a, n) => a + n[2], 0);
+    if (total > L.phrase_max_s || phrase.some(([f0, f1]) => !(f0 >= lo && f0 <= hi && f1 >= lo && f1 <= hi))) {
+      throw new Error("bookend phrase outside the Expression Layer limits");
+    }
+    parts.push(_whistle(phrase, bookend_level * peak));
+  }
+  const gap = new Float64Array(Math.round(gap_s * SR));
+  const out = new Float64Array(parts[0].length + gap.length * 2 + body.length + parts[1].length);
+  let o = 0;
+  for (const seg of [parts[0], gap, body, gap, parts[1]]) { out.set(seg, o); o += seg.length; }
+  return out;
+}
 
 // ------------------------------------------------------------ duplex
 const _half_idx = (n, which) => { const r = []; for (let i = which; i < n; i += 2) r.push(i); return r; };

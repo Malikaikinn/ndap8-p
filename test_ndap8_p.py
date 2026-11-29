@@ -3,6 +3,7 @@ import unittest
 import numpy as np
 import ndap
 import ndap8_p as p
+import ndap8_p_legacy as p_wire
 
 
 class ProfileTests(unittest.TestCase):
@@ -28,17 +29,17 @@ class ProfileTests(unittest.TestCase):
 
     def test_actual_rs_correction(self):
         data=(b"Correcting corrupted bytes in a single codeword. "*4)
-        mode=ndap.MODES["B"]
-        chunk,=ndap._split_work(data,mode)
-        stored,flags=ndap._stored_of(chunk)
+        mode=p_wire.MODES["B"]
+        chunk,=p_wire._split_work(data,mode)
+        stored,flags=p_wire._stored_of(chunk)
         self.assertLess(len(stored)+4,mode.rs_data)
         for count in (5,33):
-            wire=bytearray(ndap._frame_rs(stored,flags,mode.rs_data,mode.rs_nsym))
+            wire=bytearray(p_wire._frame_rs(stored,flags,mode.rs_data,mode.rs_nsym))
             for i in range(count):
-                wire[ndap.HDR_LEN+i+3]^=0x21
-            audio=np.r_[p._SYNC,ndap._mini_encode("B",0x5042,0,1,len(chunk),p._MASK,
+                wire[p_wire.HDR_LEN+i+3]^=0x21
+            audio=np.r_[p._SYNC,p_wire._mini_encode("B",0x5042,0,1,len(chunk),p._MASK,
                           cfg=p._MINI,final=True),
-                          ndap._modulate_g(bytes(wire),p._PAYLOAD_CFG,mode.guard)]
+                          p_wire._modulate_g(bytes(wire),p._PAYLOAD_CFG,mode.guard)]
             audio*=p._envelope(len(audio))
             if count==5:
                 self.assertEqual(p.decode(audio),data)
